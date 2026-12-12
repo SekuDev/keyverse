@@ -1,0 +1,37 @@
+name: Build KEYVERSE APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.5'
+      - name: Generate Android project
+        run: |
+          flutter create --platforms=android --org com.sekudev --project-name keyverse --no-pub build-keyverse
+          python3 tools/prepare.py build-keyverse
+      - name: Analyze and compile
+        working-directory: build-keyverse
+        run: |
+          flutter pub get
+          flutter analyze lib
+          flutter build apk --release
+      - name: Package test APK
+        run: cp build-keyverse/build/app/outputs/flutter-apk/app-release.apk KEYVERSE-0.1-test.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KEYVERSE-0.1-test
+          path: KEYVERSE-0.1-test.apk
+          retention-days: 7
+          if-no-files-found: error
