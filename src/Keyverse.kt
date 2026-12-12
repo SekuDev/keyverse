@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ClipboardManager
 import android.os.SystemClock
+import android.os.Build
+import android.os.Vibrator
+import android.os.VibrationEffect
 import android.view.accessibility.AccessibilityManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -37,7 +40,7 @@ class MainActivity : FlutterActivity() {
         val prefs = getSharedPreferences(PREF, Context.MODE_PRIVATE)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "keyverse/settings").setMethodCallHandler { call, result ->
             when (call.method) {
-                "read" -> result.success(mapOf("theme" to prefs.getString("theme","Midnight"), "sound" to prefs.getBoolean("sound",false), "haptics" to prefs.getBoolean("haptics",true), "profile" to prefs.getString("profile","Thock"), "volume" to prefs.getInt("volume",65), "height" to prefs.getInt("height",49), "gap" to prefs.getInt("gap",2), "radius" to prefs.getInt("radius",8), "numbers" to prefs.getBoolean("numbers",true), "depth" to prefs.getBoolean("depth",true)))
+                "read" -> result.success(mapOf("theme" to prefs.getString("theme","Midnight"), "sound" to prefs.getBoolean("sound",false), "haptics" to prefs.getBoolean("haptics",true), "profile" to prefs.getString("profile","Thock"), "volume" to prefs.getInt("volume",65), "height" to prefs.getInt("height",49), "gap" to prefs.getInt("gap",2), "radius" to prefs.getInt("radius",8), "numbers" to prefs.getBoolean("numbers",true), "depth" to prefs.getBoolean("depth",true), "strength" to prefs.getInt("strength",45)))
                 "save" -> {
                     prefs.edit().putString("theme", call.argument<String>("theme") ?: "Midnight")
                         .putBoolean("sound", call.argument<Boolean>("sound") ?: false)
@@ -48,7 +51,8 @@ class MainActivity : FlutterActivity() {
                         .putInt("gap",(call.argument<Int>("gap") ?: 2).coerceIn(0,4))
                         .putInt("radius",(call.argument<Int>("radius") ?: 8).coerceIn(0,18))
                         .putBoolean("numbers",call.argument<Boolean>("numbers") ?: true)
-                        .putBoolean("depth",call.argument<Boolean>("depth") ?: true).apply()
+                        .putBoolean("depth",call.argument<Boolean>("depth") ?: true)
+                        .putInt("strength",(call.argument<Int>("strength") ?: 45).coerceIn(0,100)).apply()
                     result.success(null)
                 }
                 "enable" -> { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)); result.success(null) }
@@ -103,6 +107,10 @@ class KeyverseIme : InputMethodService() {
     private var depth = true
     private var volume = .65f
     private var profile = "Thock"
+    private var strength = 45
+    private var systemHaptics = true
+    private val motor by lazy { getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator }
+    private val accessibility by lazy { getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager }
     private val samples = mutableMapOf<String, Int>()
     private val readySamples = mutableSetOf<Int>()
     private fun loadPrefs() {
@@ -115,6 +123,8 @@ class KeyverseIme : InputMethodService() {
         radiusDp = prefs.getInt("radius",8).coerceIn(0,18)
         numbers = prefs.getBoolean("numbers",true)
         depth = prefs.getBoolean("depth",true)
+        strength = prefs.getInt("strength",45).coerceIn(0,100)
+        systemHaptics = Settings.System.getInt(contentResolver,Settings.System.HAPTIC_FEEDBACK_ENABLED,1) == 1
     }
     private var symbols = false
     private var numeric = false
@@ -136,7 +146,6 @@ class KeyverseIme : InputMethodService() {
     override fun onCreateInputView(): View {
         panel = object : LinearLayout(this) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                val accessibility = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
                 if (accessibility.isTouchExplorationEnabled) return super.dispatchTouchEvent(event)
                 val index = event.actionIndex
                 when (event.actionMasked) {
@@ -339,7 +348,11 @@ class KeyverseIme : InputMethodService() {
         }
         if (value != "SPACE") lastSpace = 0
         if (value != "SHIFT") lastShift = 0
-        if (hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (hapticsEnabled && systemHaptics && strength > 0) {
+            if (Build.VERSION.SDK_INT >= 26 && motor?.hasAmplitudeControl() == true) {
+                motor?.vibrate(VibrationEffect.createOneShot(if (value == "SPACE") 14L else 9L,(strength*255/100).coerceIn(1,255)))
+            } else view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
         val id = samples[profile]
         if (!sensitive && soundEnabled && volume > 0 && id != null && id in readySamples) pool?.play(id,volume,volume,1,0,when(value) {"SPACE" -> .75f; "DEL" -> .9f; "ENTER" -> .82f; else -> 1f})
     }
