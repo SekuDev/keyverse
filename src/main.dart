@@ -41,7 +41,7 @@ class _StudioState extends State<Studio> {
     appBar: AppBar(title: const Text('KEYVERSE')),
     body: SafeArea(child: ListView(padding: const EdgeInsets.all(20), children: [
       Text('Your keys. Your feel.', style: Theme.of(context).textTheme.headlineMedium),
-      const SizedBox(height: 8), const Text('Foundation preview • 0.1'),
+      const SizedBox(height: 8), const Text('Typing responsiveness preview • 0.2'),
       const SizedBox(height: 24),
       FilledButton(onPressed: () => action('enable'), child: const Text('1. Enable KEYVERSE')),
       OutlinedButton(onPressed: () => action('select'), child: const Text('2. Select KEYVERSE')),
