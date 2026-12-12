@@ -2,6 +2,9 @@ package com.sekudev.keyverse
 
 import android.content.Context
 import android.content.Intent
+import android.content.ClipboardManager
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -34,11 +37,18 @@ class MainActivity : FlutterActivity() {
         val prefs = getSharedPreferences(PREF, Context.MODE_PRIVATE)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "keyverse/settings").setMethodCallHandler { call, result ->
             when (call.method) {
-                "read" -> result.success(mapOf("theme" to prefs.getString("theme","Midnight"), "sound" to prefs.getBoolean("sound",false), "haptics" to prefs.getBoolean("haptics",true)))
+                "read" -> result.success(mapOf("theme" to prefs.getString("theme","Midnight"), "sound" to prefs.getBoolean("sound",false), "haptics" to prefs.getBoolean("haptics",true), "profile" to prefs.getString("profile","Thock"), "volume" to prefs.getInt("volume",65), "height" to prefs.getInt("height",49), "gap" to prefs.getInt("gap",2), "radius" to prefs.getInt("radius",8), "numbers" to prefs.getBoolean("numbers",true), "depth" to prefs.getBoolean("depth",true)))
                 "save" -> {
                     prefs.edit().putString("theme", call.argument<String>("theme") ?: "Midnight")
                         .putBoolean("sound", call.argument<Boolean>("sound") ?: false)
-                        .putBoolean("haptics", call.argument<Boolean>("haptics") ?: true).apply()
+                        .putBoolean("haptics", call.argument<Boolean>("haptics") ?: true)
+                        .putString("profile",call.argument<String>("profile") ?: "Thock")
+                        .putInt("volume",(call.argument<Int>("volume") ?: 65).coerceIn(0,100))
+                        .putInt("height",(call.argument<Int>("height") ?: 49).coerceIn(40,60))
+                        .putInt("gap",(call.argument<Int>("gap") ?: 2).coerceIn(0,4))
+                        .putInt("radius",(call.argument<Int>("radius") ?: 8).coerceIn(0,18))
+                        .putBoolean("numbers",call.argument<Boolean>("numbers") ?: true)
+                        .putBoolean("depth",call.argument<Boolean>("depth") ?: true).apply()
                     result.success(null)
                 }
                 "enable" -> { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)); result.success(null) }
@@ -81,26 +91,53 @@ class KeyverseIme : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) { clearTouches(); super.onFinishInputView(finishingInput) }
     override fun onFinishInput() { clearTouches(); super.onFinishInput() }
     private var shift = false
+    private var capsLock = false
+    private var lastShift = 0L
+    private var lastSpace = 0L
+    private var emoji = false
+    private var extraSymbols = false
+    private var numbers = true
+    private var heightDp = 49
+    private var gapDp = 2
+    private var radiusDp = 8
+    private var depth = true
+    private var volume = .65f
+    private var profile = "Thock"
+    private val samples = mutableMapOf<String, Int>()
+    private val readySamples = mutableSetOf<Int>()
+    private fun loadPrefs() {
+        soundEnabled = prefs.getBoolean("sound",false)
+        hapticsEnabled = prefs.getBoolean("haptics",true)
+        profile = prefs.getString("profile","Thock") ?: "Thock"
+        volume = prefs.getInt("volume",65).coerceIn(0,100)/100f
+        heightDp = prefs.getInt("height",49).coerceIn(40,60)
+        gapDp = prefs.getInt("gap",2).coerceIn(0,4)
+        radiusDp = prefs.getInt("radius",8).coerceIn(0,18)
+        numbers = prefs.getBoolean("numbers",true)
+        depth = prefs.getBoolean("depth",true)
+    }
     private var symbols = false
     private var numeric = false
     private var sensitive = false
     private var pool: SoundPool? = null
-    private var sample = 0
-    @Volatile private var ready = false
     private val prefs get() = getSharedPreferences(PREF, Context.MODE_PRIVATE)
     override fun onCreate() {
         super.onCreate()
         pool = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build()
-        pool?.setOnLoadCompleteListener { _, _, status -> ready = status == 0 }
-        sample = pool?.load(this, R.raw.keyclick, 1) ?: 0
+        pool?.setOnLoadCompleteListener { _, id, status -> if (status == 0) readySamples.add(id) }
+        for ((name,res) in mapOf("Thock" to R.raw.thock, "Cream" to R.raw.cream, "Clack" to R.raw.clack, "Click" to R.raw.click)) {
+            samples[name] = pool?.load(this,res,1) ?: 0
+        }
     }
     override fun onDestroy() { clearTouches(); pool?.release(); pool = null; super.onDestroy() }
     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
     override fun onCreateInputView(): View {
         panel = object : LinearLayout(this) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val accessibility = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+                if (accessibility.isTouchExplorationEnabled) return super.dispatchTouchEvent(event)
                 val index = event.actionIndex
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -137,6 +174,7 @@ class KeyverseIme : InputMethodService() {
                 return true
             }
         }.apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4),dp(5),dp(4),dp(8)) }
+        loadPrefs()
         drawKeys()
         return panel
     }
@@ -150,9 +188,10 @@ class KeyverseIme : InputMethodService() {
             (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) ||
             ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
         clearTouches()
-        shift = false; symbols = numeric
-        soundEnabled = prefs.getBoolean("sound",false)
-        hapticsEnabled = prefs.getBoolean("haptics",true)
+        loadPrefs()
+        capsLock = false; lastShift = 0; lastSpace = 0; emoji = false; extraSymbols = false
+        symbols = numeric
+        shift = !numeric && !sensitive && (currentInputConnection?.getCursorCapsMode(InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) ?: 0) != 0
         if (::panel.isInitialized) drawKeys()
     }
     // Include the visual gaps in each neighboring key's touch target.
@@ -184,7 +223,7 @@ class KeyverseIme : InputMethodService() {
     private fun refreshShiftLabels() {
         for ((value, button) in keyButtons) {
             if (value == "SHIFT") {
-                button.text = if (shift) "⇧•" else "⇧"
+                button.text = if (capsLock) "⇪" else if (shift) "⇧•" else "⇧"
                 button.contentDescription = if (shift) "Shift on" else "Shift"
             } else if (value.length == 1 && value[0] in 'a'..'z') {
                 button.text = if (shift) value.uppercase() else value
@@ -192,28 +231,42 @@ class KeyverseIme : InputMethodService() {
             }
         }
     }
-    private fun shape(color: Int) = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(color) }
+    private fun shape(color: Int) = GradientDrawable().apply { cornerRadius = dp(radiusDp).toFloat(); setColor(color) }
     private fun drawKeys() {
         val theme = prefs.getString("theme","Midnight")
-        val ivory = theme == "Ivory"
-        val spectrum = theme == "Spectrum"
-        val bg = Color.parseColor(if (ivory) "#D8D2C5" else "#10131C")
-        val key = Color.parseColor(if (ivory) "#F7F2E7" else "#292F40")
-        val text = Color.parseColor(if (ivory) "#302A23" else "#F4F5FF")
-        val accent = Color.parseColor(if (spectrum) "#286B82" else if (ivory) "#C7B49C" else "#414B68")
-        val pressed = Color.parseColor(if (ivory) "#D9C7AE" else "#505E88")
+        val palette = when(theme) {
+            "Ivory" -> listOf("#D8D2C5","#F7F2E7","#302A23","#C7B49C","#D9C7AE")
+            "Spectrum" -> listOf("#10131C","#292F40","#F4F5FF","#286B82","#505E88")
+            "OLED" -> listOf("#000000","#141414","#FFFFFF","#303030","#444444")
+            "Sakura" -> listOf("#F6DDE8","#FFF2F8","#502B40","#E9B4CC","#F0C8DB")
+            "Forest" -> listOf("#101E19","#263C32","#E1F5E8","#396A50","#4B8061")
+            "Glacier" -> listOf("#142331","#2C4357","#F1FAFF","#467694","#648DAB")
+            "Amber" -> listOf("#251C15","#403124","#FFF0D9","#8B5730","#AA7446")
+            else -> listOf("#10131C","#292F40","#F4F5FF","#414B68","#505E88")
+        }.map { Color.parseColor(it) }
+        val (bg,key,text,accent,pressed) = palette
         clearTouches(); keyButtons.clear()
         panel.setBackgroundColor(bg); panel.removeAllViews()
         val rows = when {
             numeric -> listOf(listOf("1","2","3"),listOf("4","5","6"),listOf("7","8","9"),listOf(".","0","DEL"),listOf("-","SPACE","ENTER"))
-            symbols -> listOf("1234567890".map { it.toString() }, listOf("@","#","\$","%","&","*","-","+","(",")"),listOf("ABC","!","?","/",";",":","'","DEL"),listOf("SPACE",",",".","ENTER"))
-            else -> listOf("qwertyuiop".map { it.toString() }, "asdfghjkl".map { it.toString() }, listOf("SHIFT") + "zxcvbnm".map { it.toString() } + listOf("DEL"),listOf("?123",",","SPACE",".","ENTER"))
+            emoji -> listOf(listOf("😀","😂","🥹","😍","😎","😭","😅","😊"),listOf("❤️","🔥","✨","👍","🙏","💀","🎉","🤔"),listOf("🥰","😴","🤩","😮","😡","💯","✅","DEL"),listOf("ABC","SPACE","ENTER"))
+            symbols && extraSymbols -> listOf(listOf("~","§","£","€","¥","₱","^","°","=","_"),listOf("[","]","{","}","<",">","|","\\","•"),listOf("1/2","©","®","™","\"","DEL"),listOf("ABC",",","SPACE",".","ENTER"))
+            symbols -> listOf("1234567890".map { it.toString() }, listOf("@","#","\$","%","&","*","-","+","(",")"),listOf("2/2","!","?","/",";",":","'","DEL"),listOf("ABC",",","SPACE",".","ENTER"))
+            else -> buildList {
+                if (!sensitive) add(listOf("SET","←","→","PASTE","☺","IME"))
+                if (numbers || sensitive) add("1234567890".map { it.toString() })
+                add("qwertyuiop".map { it.toString() })
+                add("asdfghjkl".map { it.toString() })
+                add(listOf("SHIFT") + "zxcvbnm".map { it.toString() } + listOf("DEL"))
+                add(listOf("?123",",","SPACE",".","ENTER"))
+            }
         }
         for (row in rows) {
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
             for (value in row) {
-                val special = value in listOf("SHIFT","DEL","SPACE","ENTER","?123","ABC")
-                val label = when (value) {"SHIFT" -> if (shift) "⇧•" else "⇧"; "DEL" -> "⌫"; "SPACE" -> "space"; "ENTER" -> "↵"; else -> if (shift && !symbols) value.uppercase() else value}
+                val toolbar = row.firstOrNull() == "SET"
+                val special = toolbar || value in listOf("SHIFT","DEL","SPACE","ENTER","?123","ABC","1/2","2/2")
+                val label = when (value) {"SHIFT" -> if (capsLock) "⇪" else if (shift) "⇧•" else "⇧"; "SET" -> "⚙"; "PASTE" -> "Paste"; "IME" -> "⌨"; "DEL" -> "⌫"; "SPACE" -> "space"; "ENTER" -> "↵"; else -> if (shift && !symbols) value.uppercase() else value}
                 val button = Button(this).apply {
                     this.text = label; contentDescription = when(value) {"DEL" -> "Backspace"; "SHIFT" -> "Shift"; "SPACE" -> "Space"; "ENTER" -> "Enter"; else -> label}
                     isAllCaps = false; textSize = if (special) 15f else 19f; setTextColor(text)
@@ -221,7 +274,7 @@ class KeyverseIme : InputMethodService() {
                     minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0; setPadding(0,0,0,0)
                     background = StateListDrawable().apply {
                         addState(intArrayOf(android.R.attr.state_pressed), shape(pressed))
-                        addState(intArrayOf(), shape(if (special) accent else key))
+                        addState(intArrayOf(), if (depth && !toolbar) android.graphics.drawable.LayerDrawable(arrayOf(shape(pressed),shape(if (special) accent else key))).apply { setLayerInset(1,0,0,0,dp(3)) } else shape(if (special) accent else key))
                     }
                     stateListAnimator = null
                     isSoundEffectsEnabled = false
@@ -231,18 +284,46 @@ class KeyverseIme : InputMethodService() {
                 }
                 keyButtons[value] = button
                 val weight = when(value) {"SPACE" -> 4f; "SHIFT","DEL","ENTER","?123","ABC" -> 1.4f; else -> 1f}
-                line.addView(button, LinearLayout.LayoutParams(0, dp(49),weight).apply { setMargins(dp(2),dp(3),dp(2),dp(3)) })
+                line.addView(button, LinearLayout.LayoutParams(0, dp(if (toolbar) 34 else heightDp),weight).apply { setMargins(dp(gapDp),dp(gapDp),dp(gapDp),dp(gapDp)) })
             }
             panel.addView(line)
         }
     }
     private fun press(value: String, view: View) {
         val connection = currentInputConnection ?: return
+        val now = SystemClock.uptimeMillis()
         when(value) {
-            "SHIFT" -> {shift = !shift; refreshShiftLabels()}
-            "?123","ABC" -> {symbols = !symbols; shift = false; drawKeys()}
+            "SHIFT" -> {
+                if (capsLock) { capsLock = false; shift = false; lastShift = 0 }
+                else if (lastShift != 0L && now-lastShift < 350L) { capsLock = true; shift = true; lastShift = 0 }
+                else {shift = !shift; lastShift = now}
+                refreshShiftLabels()
+            }
+            "?123" -> {symbols = true; emoji = false; extraSymbols = false; shift = false; drawKeys()}
+            "ABC" -> {symbols = false; emoji = false; extraSymbols = false; shift = capsLock; drawKeys()}
+            "1/2","2/2" -> {extraSymbols = !extraSymbols; drawKeys()}
+            "☺" -> {emoji = true; symbols = false; drawKeys()}
+            "SET" -> startActivity(Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "IME" -> (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+            "←" -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            "→" -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT)
+            "PASTE" -> if (!sensitive) {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = clipboard.primaryClip
+                if (clip != null && clip.itemCount > 0) clip.getItemAt(0).text?.let { connection.commitText(it,1) }
+            }
             "DEL" -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-            "SPACE" -> connection.commitText(" ",1)
+            "SPACE" -> {
+                if (!sensitive && !numeric && !symbols && !emoji && lastSpace != 0L && now-lastSpace < 450L) {
+                    val before = connection.getTextBeforeCursor(2,0)?.toString().orEmpty()
+                    if (before.length == 2 && before[0].isLetterOrDigit() && before[1] == ' ') {
+                        connection.deleteSurroundingText(1,0)
+                        connection.commitText(". ",1)
+                        if (!capsLock) {shift = true; refreshShiftLabels()}
+                        lastSpace = 0
+                    } else {connection.commitText(" ",1); lastSpace = now}
+                } else {connection.commitText(" ",1); lastSpace = now}
+            }
             "ENTER" -> {
                 val options = currentInputEditorInfo?.imeOptions ?: 0
                 val action = options and EditorInfo.IME_MASK_ACTION
@@ -252,11 +333,14 @@ class KeyverseIme : InputMethodService() {
                 } else connection.commitText("\n",1)
             }
             else -> {
-                connection.commitText(if (shift && !symbols) value.uppercase() else value,1)
-                if (shift) {shift = false; refreshShiftLabels()}
+                connection.commitText(if (shift && !symbols && !emoji) value.uppercase() else value,1)
+                if (shift && !capsLock && !emoji) {shift = false; refreshShiftLabels()}
             }
         }
+        if (value != "SPACE") lastSpace = 0
+        if (value != "SHIFT") lastShift = 0
         if (hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        if (!sensitive && soundEnabled && ready) pool?.play(sample,.65f,.65f,1,0,if (value == "SPACE") .75f else 1f)
+        val id = samples[profile]
+        if (!sensitive && soundEnabled && volume > 0 && id != null && id in readySamples) pool?.play(id,volume,volume,1,0,when(value) {"SPACE" -> .75f; "DEL" -> .9f; "ENTER" -> .82f; else -> 1f})
     }
 }
