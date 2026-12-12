@@ -10,6 +10,9 @@ import android.inputmethodservice.InputMethodService
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.provider.Settings
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -48,6 +51,35 @@ class MainActivity : FlutterActivity() {
 
 class KeyverseIme : InputMethodService() {
     private lateinit var panel: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private val held = mutableMapOf<Int, View>()
+    private val keyButtons = linkedMapOf<String, Button>()
+    private var repeatPointer: Int? = null
+    private var repeatButton: View? = null
+    private var repeatCount = 0
+    private var soundEnabled = false
+    private var hapticsEnabled = true
+    private val repeatDelete = object : Runnable {
+        override fun run() {
+            val pointer = repeatPointer ?: return
+            val button = repeatButton ?: return
+            if (held[pointer] !== button || !button.isAttachedToWindow || currentInputConnection == null) { stopRepeat(); return }
+            press("DEL", button)
+            repeatCount++
+            handler.postDelayed(this, if (repeatCount > 10) 45L else 75L)
+        }
+    }
+    private fun stopRepeat() {
+        handler.removeCallbacks(repeatDelete)
+        repeatPointer = null; repeatButton = null; repeatCount = 0
+    }
+    private fun clearTouches() {
+        stopRepeat()
+        held.values.forEach { it.isPressed = false }
+        held.clear()
+    }
+    override fun onFinishInputView(finishingInput: Boolean) { clearTouches(); super.onFinishInputView(finishingInput) }
+    override fun onFinishInput() { clearTouches(); super.onFinishInput() }
     private var shift = false
     private var symbols = false
     private var numeric = false
@@ -64,10 +96,47 @@ class KeyverseIme : InputMethodService() {
         pool?.setOnLoadCompleteListener { _, _, status -> ready = status == 0 }
         sample = pool?.load(this, R.raw.keyclick, 1) ?: 0
     }
-    override fun onDestroy() { pool?.release(); pool = null; super.onDestroy() }
+    override fun onDestroy() { clearTouches(); pool?.release(); pool = null; super.onDestroy() }
     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
     override fun onCreateInputView(): View {
-        panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4),dp(5),dp(4),dp(8)) }
+        panel = object : LinearLayout(this) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val index = event.actionIndex
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (event.actionMasked == MotionEvent.ACTION_DOWN) clearTouches()
+                        val pointer = event.getPointerId(index)
+                        val button = hitKey(event.getX(index), event.getY(index)) ?: return true
+                        val value = button.tag as String
+                        held[pointer] = button
+                        button.isPressed = true
+                        if (value != "DEL") stopRepeat()
+                        press(value, button)
+                        if (value == "DEL" && held[pointer] === button) {
+                            stopRepeat()
+                            repeatPointer = pointer; repeatButton = button
+                            handler.postDelayed(repeatDelete, 350L)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val p = repeatPointer
+                        if (p != null) {
+                            val i = event.findPointerIndex(p)
+                            if (i < 0 || hitKey(event.getX(i), event.getY(i)) !== repeatButton) stopRepeat()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                        val pointer = event.getPointerId(index)
+                        val button = held.remove(pointer)
+                        if (button != null && !held.containsValue(button)) button.isPressed = false
+                        if (repeatPointer == pointer) stopRepeat()
+                        if (event.actionMasked == MotionEvent.ACTION_UP) clearTouches()
+                    }
+                    MotionEvent.ACTION_CANCEL -> clearTouches()
+                }
+                return true
+            }
+        }.apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4),dp(5),dp(4),dp(8)) }
         drawKeys()
         return panel
     }
@@ -80,8 +149,48 @@ class KeyverseIme : InputMethodService() {
         sensitive = (cls == InputType.TYPE_CLASS_TEXT && variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) ||
             (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) ||
             ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+        clearTouches()
         shift = false; symbols = numeric
+        soundEnabled = prefs.getBoolean("sound",false)
+        hapticsEnabled = prefs.getBoolean("haptics",true)
         if (::panel.isInitialized) drawKeys()
+    }
+    // Include the visual gaps in each neighboring key's touch target.
+    private fun hitKey(x: Float, y: Float): Button? {
+        if (!::panel.isInitialized || y < 0 || y > panel.height || x < 0 || x > panel.width) return null
+        var row: LinearLayout? = null
+        var bestY = Float.MAX_VALUE
+        for (i in 0 until panel.childCount) {
+            val candidate = panel.getChildAt(i) as LinearLayout
+            val distance = kotlin.math.abs(y - (candidate.top + candidate.bottom) / 2f)
+            if (distance < bestY) { bestY = distance; row = candidate }
+        }
+        val line = row ?: return null
+        var button: Button? = null
+        var bestX = Float.MAX_VALUE
+        for (i in 0 until line.childCount) {
+            val candidate = line.getChildAt(i) as Button
+            val left = line.left + candidate.left
+            val right = line.left + candidate.right
+            val distance = when {
+                x < left -> left - x
+                x > right -> x - right
+                else -> 0f
+            }
+            if (distance < bestX) { bestX = distance; button = candidate }
+        }
+        return button
+    }
+    private fun refreshShiftLabels() {
+        for ((value, button) in keyButtons) {
+            if (value == "SHIFT") {
+                button.text = if (shift) "⇧•" else "⇧"
+                button.contentDescription = if (shift) "Shift on" else "Shift"
+            } else if (value.length == 1 && value[0] in 'a'..'z') {
+                button.text = if (shift) value.uppercase() else value
+                button.contentDescription = button.text
+            }
+        }
     }
     private fun shape(color: Int) = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(color) }
     private fun drawKeys() {
@@ -93,6 +202,7 @@ class KeyverseIme : InputMethodService() {
         val text = Color.parseColor(if (ivory) "#302A23" else "#F4F5FF")
         val accent = Color.parseColor(if (spectrum) "#286B82" else if (ivory) "#C7B49C" else "#414B68")
         val pressed = Color.parseColor(if (ivory) "#D9C7AE" else "#505E88")
+        clearTouches(); keyButtons.clear()
         panel.setBackgroundColor(bg); panel.removeAllViews()
         val rows = when {
             numeric -> listOf(listOf("1","2","3"),listOf("4","5","6"),listOf("7","8","9"),listOf(".","0","DEL"),listOf("-","SPACE","ENTER"))
@@ -115,9 +225,11 @@ class KeyverseIme : InputMethodService() {
                     }
                     stateListAnimator = null
                     isSoundEffectsEnabled = false
-                    isHapticFeedbackEnabled = prefs.getBoolean("haptics",true)
+                    tag = value
+                    isHapticFeedbackEnabled = hapticsEnabled
                     setOnClickListener { press(value, this) }
                 }
+                keyButtons[value] = button
                 val weight = when(value) {"SPACE" -> 4f; "SHIFT","DEL","ENTER","?123","ABC" -> 1.4f; else -> 1f}
                 line.addView(button, LinearLayout.LayoutParams(0, dp(49),weight).apply { setMargins(dp(2),dp(3),dp(2),dp(3)) })
             }
@@ -127,7 +239,7 @@ class KeyverseIme : InputMethodService() {
     private fun press(value: String, view: View) {
         val connection = currentInputConnection ?: return
         when(value) {
-            "SHIFT" -> {shift = !shift; drawKeys()}
+            "SHIFT" -> {shift = !shift; refreshShiftLabels()}
             "?123","ABC" -> {symbols = !symbols; shift = false; drawKeys()}
             "DEL" -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             "SPACE" -> connection.commitText(" ",1)
@@ -141,10 +253,10 @@ class KeyverseIme : InputMethodService() {
             }
             else -> {
                 connection.commitText(if (shift && !symbols) value.uppercase() else value,1)
-                if (shift) {shift = false; drawKeys()}
+                if (shift) {shift = false; refreshShiftLabels()}
             }
         }
-        if (prefs.getBoolean("haptics",true)) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        if (!sensitive && prefs.getBoolean("sound",false) && ready) pool?.play(sample,.65f,.65f,1,0,if (value == "SPACE") .75f else 1f)
+        if (hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (!sensitive && soundEnabled && ready) pool?.play(sample,.65f,.65f,1,0,if (value == "SPACE") .75f else 1f)
     }
 }
