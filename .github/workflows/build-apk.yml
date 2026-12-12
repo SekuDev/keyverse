@@ -30,12 +30,12 @@ jobs:
         run: |
           flutter pub get
           flutter analyze lib
-          flutter build apk --release --build-name=0.2.0 --build-number=2
+          flutter build apk --release --build-name=0.3.0 --build-number=3
       - name: Package test APK
-        run: cp build-keyverse/build/app/outputs/flutter-apk/app-release.apk KEYVERSE-0.2-test.apk
+        run: cp build-keyverse/build/app/outputs/flutter-apk/app-release.apk KEYVERSE-0.3-test.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: KEYVERSE-0.2-test
-          path: KEYVERSE-0.2-test.apk
+          name: KEYVERSE-0.3-test
+          path: KEYVERSE-0.3-test.apk
           retention-days: 7
           if-no-files-found: error
