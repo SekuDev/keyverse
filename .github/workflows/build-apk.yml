@@ -1,6 +1,10 @@
 name: Build KEYVERSE APK
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-apk.yml'
 permissions:
   contents: read
 jobs:
